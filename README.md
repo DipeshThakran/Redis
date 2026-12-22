@@ -6,9 +6,27 @@ A lightweight, high-throughput Redis-compatible in-memory data store written in 
 
 ---
 
-## Key Architectural Upgrades
+## Visual Architecture & Scaling
 
-This engine was evolved from a single-mutex, `std::vector`-backed prototype into a concurrent, cache-aligned sharded store:
+### 32-Shard Lock-Striping Router
+Keys map deterministically to 32 cache-line-aligned (`alignas(64)`) shards via `std::hash<std::string>{}(key) % 32`. Compared to a single global mutex (where 7 of 8 threads block behind one lock), 32-shard striping lets concurrent requests execute in parallel across independent `Shard` mutexes.
+
+<p align="center">
+  <img src="img/shardvisual.gif" alt="Lock-Striping Contention Animation (32 Shards vs 4 Shards vs 1 Global Lock)" width="680" />
+</p>
+
+> Open [shardvisual.html](shardvisual.html) locally in a browser to interactively toggle `1 Global Lock`, `4 Shards`, and `32 Shards`, adjust thread counts (`1`–`8`), inspect shard queues, and fire new request waves.
+
+### Thread-Count Throughput Scaling
+Benchmarking `1` to `32` threads in [benchmark.cpp](benchmark.cpp) across `100% GET`, `80% GET / 20% SET`, and `100% SET` highlights hardware saturation at **4 threads** (P-core peak) before E-core spillover and cross-cluster synchronization cause a **-35% to -58%** drop at **8 threads**:
+
+<p align="center">
+  <img src="img/Screenshot%202026-12-22%20at%2011.15.06%E2%80%AFPM.png" alt="Throughput Scaling by Thread Count (1T to 32T)" width="680" />
+</p>
+
+---
+
+## Key Architectural Upgrades
 
 | Area | Baseline | Current Implementation | Impact |
 | :--- | :--- | :--- | :--- |
@@ -20,14 +38,13 @@ This engine was evolved from a single-mutex, `std::vector`-backed prototype into
 
 ---
 
-## Architecture Overview
+## Architecture Details
 
 - **Sharded Storage (`include/RedisDatabase.h`, `src/RedisDatabase.cpp`)**:
   - `std::array<Shard, 32>` where each `alignas(64) Shard` prevents false sharing across CPU cores and owns its own `std::mutex`, `kv_store`, `list_store` (`std::deque<std::string>`), `hash_store`, and `expiry_map`.
-  - Keys map to shards in O(1) via `std::hash<std::string>{}(key) % 32`.
 - **Expiration Engine**:
-  - **Lazy path**: Key reads/writes (`GET`, `TYPE`, `DEL`, `EXPIRE`, `RENAME`, list/hash reads & writes) call `isExpiredAndDelete(shard, key)` in O(1) while holding only that key's shard mutex.
-  - **Active path**: A dedicated background thread in `RedisDatabase` waits on `cleanup_cv` for 5 seconds per cycle (waking immediately on destructor shutdown) and sweeps expired entries per shard via `purgeExpiredLocked(shard)`.
+  - **Lazy path**: Key reads/writes (`GET`, `TYPE`, `DEL`, `EXPIRE`, `RENAME`, list/hash operations) call `isExpiredAndDelete(shard, key)` in O(1) while holding only that key's shard mutex.
+  - **Active path**: A background thread in `RedisDatabase` waits on `cleanup_cv` for 5 seconds per cycle (waking immediately on destructor shutdown) and sweeps expired entries per shard via `purgeExpiredLocked(shard)`.
 - **Networking & RESP (`src/RedisServer.cpp`, `src/RedisCommandHandler.cpp`)**:
   - Plain POSIX TCP socket server listening on port `6379` by default (configurable via CLI argument), spawning a `std::thread` per client connection.
   - Custom RESP parser supporting both RESP arrays (`*N\r\n$L\r\n...`) and inline whitespace-separated commands.
@@ -49,10 +66,14 @@ This engine was evolved from a single-mutex, `std::vector`-backed prototype into
 │   ├── RedisDatabase.cpp
 │   ├── RedisServer.cpp
 │   └── main.cpp
+├── img/
+│   ├── shardvisual.gif                             # Animated GIF from shardvisual.html
+│   └── Screenshot 2026-12-22 at 11.15.06 PM.png    # Thread-scaling chart (1T–32T)
 ├── benchmark.cpp               # Capacity scaling, tail-latency & bottleneck suite
 ├── plot_benchmarks.py          # Generates benchmark_results.png (dark-theme log plot)
 ├── benchmark_results.png       # Baseline vs. optimized throughput chart
-├── benchmark_race.html         # Interactive browser visualization of optimization speedups
+├── benchmark_race.html         # Interactive browser race visualization
+├── shardvisual.html            # Interactive lock-striping contention diagram
 ├── test_all.sh                 # End-to-end command test suite using redis-cli
 ├── Concepts,UseCases&Tests.md  # Design notes and command examples
 └── Makefile                    # Build rules for my_redis_server
@@ -137,7 +158,7 @@ redis-cli -p 6379
 ## Testing & Benchmarking
 
 ### Functional End-to-End Tests
-Start `./my_redis_server` in one terminal, then run [test_all.sh](file:///Users/dipeshthakran/redis/test_all.sh) in another:
+Start `./my_redis_server` in one terminal, then run [test_all.sh](test_all.sh) in another:
 ```bash
 chmod +x test_all.sh
 ./test_all.sh
@@ -158,6 +179,7 @@ g++ -std=c++17 -O3 -Wall -pthread -Iinclude benchmark.cpp src/RedisDatabase.cpp 
 ./benchmark
 ```
 
-### Visualizations
-- **Interactive Race**: Open [benchmark_race.html](file:///Users/dipeshthakran/redis/benchmark_race.html) in a browser to animate the baseline vs. optimized race and single-lock vs. 32-shard contention.
+### Interactive Visualizations
+- **Lock-Striping Diagram**: Open [shardvisual.html](shardvisual.html) in a browser (animated preview embedded above via `img/shardvisual.gif`).
+- **Optimization Race**: Open [benchmark_race.html](benchmark_race.html) in a browser to animate the baseline vs. optimized race and single-lock vs. 32-shard contention.
 - **Regenerate Chart**: Run `python3 plot_benchmarks.py` (requires `matplotlib` and `numpy`) to regenerate `benchmark_results.png`.
